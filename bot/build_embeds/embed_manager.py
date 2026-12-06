@@ -358,14 +358,11 @@ class ChooseSimbolsAmount(Modal):
             if json_start == -1:
                 await interaction.respond("Ошибка: после 'Info: ' не найден JSON-массив.")
                 return
-            json_end = json_str.rfind(']') + 1
-            if json_end == 0:
-                await interaction.respond("Ошибка: после 'Info: ' не найден завершающий ']' для JSON-массива.")
-                return
-            json_data = json_str[json_start:json_end]
-            
             try:
-                data_list = json.loads(json_data)
+                # raw_decode разбирает ровно один массив и игнорирует хвост файла.
+                # Раньше брали до последней ']' во всём файле: если после массива
+                # были ещё строки с ']', json.loads падал с "Extra data".
+                data_list, _ = json.JSONDecoder().raw_decode(json_str, json_start)
             except json.JSONDecodeError as e:
                 logger.error(f"Ошибка декодирования JSON: {e}")
                 await interaction.respond("Ошибка: не удалось распарсить JSON-данные.")

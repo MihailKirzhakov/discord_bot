@@ -28,8 +28,15 @@ from role_application.role_application import (
 from set_group.set_group import EditGroupButton, SetGroupButton
 
 logger.remove()
+# Не больше 100 МБ на диске: текущий файл до 10 МБ + 9 предыдущих (каждый ≤ 10 МБ,
+# после сжатия обычно в разы меньше). Старее 9 архивов удаляются при ротации.
 logger.add(
-    sink='discord_bot.log', level=10, rotation='5 MB', mode='a'
+    sink='discord_bot.log',
+    level=10,
+    rotation='10 MB',
+    retention=9,
+    compression='gz',
+    mode='a',
 )
 
 intents = discord.Intents.all()
