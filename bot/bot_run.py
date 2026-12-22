@@ -16,6 +16,7 @@ from rcd_aplication.rcd_aplication import (
     AddMemberToListButton,
     CreateRCDList,
     PrivateMessageView,
+    RCDButton,
     StartRCDButton,
 )
 from rcd_aplication.rcd_list_state import import_legacy_rcd_list
@@ -71,6 +72,7 @@ async def on_ready() -> None:
     bot.add_view(SetGroupButton())
     bot.add_view(EditGroupButton())
     bot.add_view(StartRCDButton())
+    bot.add_view(RCDButton())
     bot.add_view(PrivateMessageView())
     create_rcd_list_view = CreateRCDList()
     for index, role in INDEX_CLASS_ROLE.items():
