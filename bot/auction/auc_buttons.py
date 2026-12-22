@@ -3,7 +3,7 @@ from datetime import datetime, timedelta
 from typing import cast
 
 import discord
-from core import LEADER_NICKNAME, MIN_BID_VALUE, NOT_SOLD, async_session_factory
+from core import MIN_BID_VALUE, NOT_SOLD, async_session_factory
 from core.orm.auction_orm import auc_orm
 from discord.ext import commands
 from discord.ui import Button, InputText, Modal, View
@@ -19,6 +19,28 @@ from .functions import (
 final_time: dict[str, datetime] = {}
 channel_last_message_dict: dict[str, discord.Message] = {}
 auc_id_by_name: dict[str, int] = {}
+# Аукционы, которые уже начали завершаться: ставки в них больше не принимаются.
+closing_auctions: set[str] = set()
+# Блокировка на аукцион: проверка «аукцион открыт» + запись ставки + продление таймера
+# выполняются атомарно относительно решения таймера о завершении.
+auc_locks: dict[str, asyncio.Lock] = {}
+
+AUCTION_FINISHED_MESSAGE = '_Аукцион уже завершён, ставки больше не принимаются! ❌_'
+
+
+def get_auc_lock(name_auc: str) -> asyncio.Lock:
+    return auc_locks.setdefault(name_auc, asyncio.Lock())
+
+
+def is_auction_open(name_auc: str, auction_id: int) -> bool:
+    """Аукцион открыт для ставок: это тот же аукцион, он не завершается и время не вышло."""
+    end_time = final_time.get(name_auc)
+    return (
+        auc_id_by_name.get(name_auc) == auction_id
+        and name_auc not in closing_auctions
+        and end_time is not None
+        and end_time > datetime.now()
+    )
 
 
 class StartAucModal(Modal):
@@ -264,88 +286,44 @@ class PassBid(Modal):
                 return
 
             select_bid: int = int(bid_value)
-            reserve_button_manager = self.button_manager
             user_name: str = user.display_name
             user_mention: str = user.mention
-            nowtime: datetime = datetime.now()
             sixty_seconds: timedelta = timedelta(seconds=60)
-            plus_minute: datetime = nowtime + sixty_seconds
 
-            if len(self.button_manager.children) == 0:
-                await self.button_message.edit(view=reserve_button_manager)
-                await interaction.respond(
-                    f'В момент обработки, сделанной ставки возникла ошибка!'
-                    f'Бот не сломался, попробуй сделать ставку снова. Если '
-                    f'данное сообщение появляется снова, обратись к '
-                    f'{LEADER_NICKNAME}, для скорейшего решения проблемы!',
-                    delete_after=10
+            # Модалку могли открыть до конца аукциона, а отправить после.
+            if not is_auction_open(self.name_auc, self.auction_id):
+                logger.info(
+                    f'Ставка "{user.display_name}" отклонена: аукцион '
+                    f'"{self.name_auc}" уже завершён'
                 )
-                await self.start_auc_user.send(
-                    f'_Сигнал об ошибке во время аукциона! '
-                    f'При попытке пользователя "{user.display_name}" '
-                    f'сделать ставку, произошла неизвестная ошибка! '
-                    f'Отработала резервная view._'
-                )
-                logger.error(
-                    f'При попытке сделать ставку пользователем '
-                    f'"{user.mention}" возникла неизвестная ошибка, '
-                    f'которая сносит кнопки. Во "view" сложили резервную копию.'
-                )
+                await interaction.respond(AUCTION_FINISHED_MESSAGE, delete_after=5)
+                return
 
-            async with async_session_factory() as session:
-                bid_obj = await auc_orm.get_lot_bid(
-                    session=session,
-                    auction_id=self.auction_id,
-                    lot_index=self.index
-                )
-                if not bid_obj:
-                    await interaction.respond(
-                        '_Не удалось получить данные ставки из БД! ❌_',
-                        delete_after=3
-                    )
+            async with get_auc_lock(self.name_auc):
+                # Повторная проверка под блокировкой: таймер мог успеть завершить аукцион.
+                if not is_auction_open(self.name_auc, self.auction_id):
+                    await interaction.respond(AUCTION_FINISHED_MESSAGE, delete_after=5)
                     return
-                full_label_number = bid_obj.user_bid
-                current_user_id = bid_obj.user_id
+                bid_result = await self._save_bid(interaction, user, select_bid)
+                if bid_result is None:
+                    return
+                full_label_number, current_user_id = bid_result
 
-            if current_user_id is None:
-                # Лот ещё никто не занял — стартовую ставку можно занять.
-                if select_bid < full_label_number:
-                    return await interaction.respond(
-                        '_Ставка не может быть меньше стартовой! ❌_',
-                        delete_after=5
-                    )
-            elif full_label_number >= select_bid:
-                return await interaction.respond(
-                    '_Ставка должна быть большей текущей! ❌_',
-                    delete_after=5
-                )
+                # Продление таймера — под той же блокировкой, до решения о завершении.
+                nowtime: datetime = datetime.now()
+                plus_minute: datetime = nowtime + sixty_seconds
+                current_end = final_time.get(self.name_auc)
+                extended = bool(current_end and (current_end - nowtime) < sixty_seconds)
+                if extended:
+                    final_time[self.name_auc] = plus_minute
 
-            if (select_bid - full_label_number) > 5_000_000:
-                return await interaction.respond(
-                    '_Сработала защита, твоя ставка больше текущей на 5 000 000.⚠️\n'
-                    'Ты точно не указал не ошибся с лишним ноликом?\n'
-                    'Сделай ставку меньше, разница с текущей ставкой должна быть '
-                    'не более 5 миллионов!👌_',
-                    delete_after=4
-                )
+                # Пока держим блокировку, таймер не может очистить кнопки.
+                bid_button = cast(Button, self.button_manager.children[self.index])
+                bid_button.label = f'{convert_bid(select_bid)} {user.display_name}'
+                bid_button.style = discord.ButtonStyle.blurple
+                self.button_mentions[user_name] = user_mention
 
-            async with async_session_factory() as session:
-                await auc_orm.upsert_lot_bid(
-                    session=session,
-                    auction_id=self.auction_id,
-                    lot_index=self.index,
-                    user_id=user.id,
-                    user_bid=select_bid
-                )
-                await session.commit()
-
-            bid_button = cast(Button, self.button_manager.children[self.index])
-            bid_button.label = f'{convert_bid(select_bid)} {user.display_name}'
-            bid_button.style = discord.ButtonStyle.blurple
-            self.button_mentions[user_name] = user_mention
-
-            current_end = final_time.get(self.name_auc)
-            if current_end and (current_end - nowtime) < sixty_seconds:
+            if extended and is_auction_open(self.name_auc, self.auction_id):
                 await self.button_message.edit(
                     view=self.button_manager,
                     embed=start_auc_embed(
@@ -356,7 +334,6 @@ class PassBid(Modal):
                         first_bid=convert_bid(self.start_bid)
                     )
                 )
-                final_time[self.name_auc] = plus_minute
 
             logger.info(f'Пользователь "{user.display_name}" сделал ставку')
 
@@ -390,7 +367,10 @@ class PassBid(Modal):
                         f'"{user.display_name}"!'
                     )
 
-            await self.button_message.edit(view=self.button_manager)
+            # Таймер мог завершить аукцион, пока шли запросы к Discord, —
+            # тогда не возвращаем кнопки поверх результатов.
+            if is_auction_open(self.name_auc, self.auction_id):
+                await self.button_message.edit(view=self.button_manager)
             await interaction.respond('✅', delete_after=1)
         except Exception as error:
             await interaction.respond('❌', delete_after=1)
@@ -398,6 +378,67 @@ class PassBid(Modal):
                 f'При обработке нажатия на кнопку ставки '
                 f'возникла ошибка "{error}"'
             )
+
+    async def _save_bid(
+        self,
+        interaction: discord.Interaction,
+        user: discord.Member,
+        select_bid: int
+    ) -> tuple[int, int | None] | None:
+        """
+        Проверяет ставку относительно текущей и записывает её в БД.
+        Возвращает (предыдущая ставка, id предыдущего лидера) или None, если ставка отклонена.
+        """
+        async with async_session_factory() as session:
+            bid_obj = await auc_orm.get_lot_bid(
+                session=session,
+                auction_id=self.auction_id,
+                lot_index=self.index
+            )
+            if not bid_obj:
+                await interaction.respond(
+                    '_Не удалось получить данные ставки из БД! ❌_',
+                    delete_after=3
+                )
+                return None
+            full_label_number = bid_obj.user_bid
+            current_user_id = bid_obj.user_id
+
+            if current_user_id is None:
+                # Лот ещё никто не занял — стартовую ставку можно занять.
+                if select_bid < full_label_number:
+                    await interaction.respond(
+                        '_Ставка не может быть меньше стартовой! ❌_',
+                        delete_after=5
+                    )
+                    return None
+            elif full_label_number >= select_bid:
+                await interaction.respond(
+                    '_Ставка должна быть большей текущей! ❌_',
+                    delete_after=5
+                )
+                return None
+
+            if (select_bid - full_label_number) > 5_000_000:
+                await interaction.respond(
+                    '_Сработала защита, твоя ставка больше текущей на 5 000 000.⚠️\n'
+                    'Ты точно не указал не ошибся с лишним ноликом?\n'
+                    'Сделай ставку меньше, разница с текущей ставкой должна быть '
+                    'не более 5 миллионов!👌_',
+                    delete_after=4
+                )
+                return None
+
+            await auc_orm.upsert_lot_bid(
+                session=session,
+                auction_id=self.auction_id,
+                lot_index=self.index,
+                user_id=user.id,
+                user_bid=select_bid
+            )
+            await session.commit()
+
+        return full_label_number, current_user_id
 
 
 class BidButton(Button):
@@ -434,6 +475,13 @@ class BidButton(Button):
         try:
             if self.label is None or interaction.message is None:
                 await interaction.respond('❌', delete_after=1)
+                return
+            if not is_auction_open(self.name_auc, self.auction_id):
+                await interaction.respond(
+                    AUCTION_FINISHED_MESSAGE,
+                    ephemeral=True,
+                    delete_after=5
+                )
                 return
             await interaction.response.send_modal(
                 PassBid(
@@ -518,15 +566,21 @@ async def check_timer(
         end_time = final_time.get(name_auc)
         if end_time and end_time > datetime.now():
             await asyncio.sleep(0.5)
-        else:
-            await auto_stop_auc(
-                view=view,
-                user_mention=user_mention,
-                name_auc=name_auc,
-                lot_amount=lot_amount,
-                button_mentions=button_mentions
-            )
-            break
+            continue
+        async with get_auc_lock(name_auc):
+            # Пока ждали блокировку, последняя ставка могла продлить аукцион.
+            end_time = final_time.get(name_auc)
+            if end_time and end_time > datetime.now():
+                continue
+            closing_auctions.add(name_auc)
+        await auto_stop_auc(
+            view=view,
+            user_mention=user_mention,
+            name_auc=name_auc,
+            lot_amount=lot_amount,
+            button_mentions=button_mentions
+        )
+        break
 
 
 async def auto_stop_auc(
@@ -539,6 +593,7 @@ async def auto_stop_auc(
     """
     Функция для автозавершения аукциона.
     """
+    closing_auctions.add(name_auc)
     view.disable_all_items()
     auction_id = auc_id_by_name.get(name_auc)
     sorted_list: list[str] = []
@@ -600,6 +655,8 @@ async def auto_stop_auc(
         channel_last_message_dict.pop(name_auc, None)
         final_time.pop(name_auc, None)
         auc_id_by_name.pop(name_auc, None)
+        closing_auctions.discard(name_auc)
+        auc_locks.pop(name_auc, None)
 
 
 async def restore_active_auctions(bot: discord.Bot) -> None:
